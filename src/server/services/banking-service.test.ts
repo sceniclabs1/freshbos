@@ -1,0 +1,975 @@
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { DatabaseClient } from "../../db/client";
+import { migrateDatabase } from "../../db/migrations";
+import * as schema from "../../db/schema";
+import { importedOtherWayAround } from "../../shared/bank-import-from";
+import {
+  categorizeTransaction,
+  configureBankingEnv,
+  connectSimpleFin,
+  exchangePlaidPublicToken,
+  extractInclusiveTax,
+  getExpenseCategorizerStats,
+  parseAndImportBankStatement,
+  parseStatementRaw,
+  runExpenseCategorizer,
+  syncBankConnection,
+} from "./banking-service";
+
+let sqlite: Database.Database;
+let db: DatabaseClient;
+
+beforeEach(() => {
+  sqlite = new Database(":memory:");
+  migrateDatabase(sqlite);
+  db = drizzle(sqlite, { schema }) as unknown as DatabaseClient;
+});
+
+afterEach(() => {
+  sqlite.close();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  configureBankingEnv({});
+});
+
+function seedSettings(raw: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
+  sqlite
+    .prepare(
+      `INSERT INTO business_settings (business_source_id, company_name, base_currency, country, tax_name, default_tax_rate, raw_json)
+       VALUES (@id, @name, @currency, @country, @taxName, @taxRate, @raw)`,
+    )
+    .run({
+      id: "b1",
+      name: "Acme Inc.",
+      currency: "EUR",
+      country: "DE",
+      taxName: "VAT",
+      taxRate: "20",
+      ...extra,
+      raw: JSON.stringify(raw),
+    });
+}
+
+describe("extractInclusiveTax", () => {
+  it("back-calculates included tax in minor units", () => {
+    expect(extractInclusiveTax(113, 13)).toBe(13);
+    expect(extractInclusiveTax("120.00", 20)).toBe(20);
+    expect(extractInclusiveTax(50, 0)).toBe(0);
+    expect(extractInclusiveTax(1000, 10, "JPY")).toBe(91);
+    expect(extractInclusiveTax("10.100", 10, "KWD")).toBe(0.918);
+  });
+});
+
+describe("categorizer", () => {
+  it("works on an empty database without inventing categories or tax", () => {
+    const result = categorizeTransaction(db, { merchant: "GITHUB", amount: 10 });
+    expect(result).toMatchObject({
+      categorySourceId: "",
+      taxRate1: 0,
+      taxAmount1: 0,
+      taxName1: "",
+    });
+    const stats = getExpenseCategorizerStats(db);
+    expect(stats.extractTax).toBe(false);
+    expect(JSON.stringify(stats)).not.toMatch(/hst|ontario|cibc/i);
+  });
+
+  it("resolves keyword hints against the user's own category names", () => {
+    sqlite
+      .prepare(
+        "INSERT INTO expense_categories (source_id, category, raw_json) VALUES ('c9', 'Software', '{}')",
+      )
+      .run();
+    expect(
+      categorizeTransaction(db, { merchant: "GITHUB.COM SUBSCRIPTION", amount: 10 }),
+    ).toMatchObject({
+      categorySourceId: "c9",
+      categoryName: "Software",
+    });
+  });
+
+  it("only extracts tax when the user enabled it", () => {
+    seedSettings();
+    expect(categorizeTransaction(db, { merchant: "Shop", amount: 120 }).taxAmount1).toBe(0);
+    sqlite.prepare("DELETE FROM business_settings").run();
+    seedSettings({ banking: { extractInclusiveTax: true } });
+    expect(categorizeTransaction(db, { merchant: "Shop", amount: 120 })).toMatchObject({
+      taxName1: "VAT",
+      taxRate1: 20,
+      taxAmount1: 20,
+    });
+  });
+
+  it("reads the toggle where Settings saves it (raw_json.settings.banking)", () => {
+    seedSettings({ settings: { banking: { extractInclusiveTax: true } } });
+    expect(categorizeTransaction(db, { merchant: "Shop", amount: 120 }).taxAmount1).toBe(20);
+  });
+});
+
+describe("statement import", () => {
+  it("uses the business currency and a neutral connection", () => {
+    seedSettings();
+    const result = parseAndImportBankStatement(db, {
+      content: "Date,Description,Amount\n2026-01-02,Coffee Shop,4.50\n",
+      filename: "statement.csv",
+      institutionName: "First Bank",
+    });
+    expect(result.currencyCode).toBe("EUR");
+    expect(result.bankConnectionSourceId).toBe("statement:first-bank:account");
+    const conn = sqlite
+      .prepare("SELECT status, institution_name, account_mask FROM bank_connections")
+      .get();
+    expect(conn).toEqual({
+      status: "imported",
+      institution_name: "First Bank",
+      account_mask: null,
+    });
+    const exp = sqlite.prepare("SELECT source_id, currency_code FROM expenses").get() as {
+      source_id: string;
+    };
+    expect(exp.source_id.startsWith("local-")).toBe(true);
+  });
+
+  it("imports a 300-row statement (Durable Object SQLite's 100-parameter limit)", () => {
+    seedSettings();
+    const rows = Array.from(
+      { length: 300 },
+      (_, i) => `2026-01-${String((i % 28) + 1).padStart(2, "0")},Shop ${i},${i + 1}.25`,
+    );
+    parseAndImportBankStatement(db, {
+      content: `Date,Description,Amount\n${rows.join("\n")}\n`,
+      filename: "statement.csv",
+      institutionName: "First Bank",
+    });
+    const n = (sqlite.prepare("SELECT COUNT(*) AS n FROM bank_transactions").get() as { n: number })
+      .n;
+    expect(n).toBe(300);
+  });
+
+  const ofx = (
+    acct: string,
+    rows: Array<[fitId: string, date: string, amount: string, name: string]>,
+  ) =>
+    `OFXHEADER:100\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD<BANKACCTFROM><BANKID>111<ACCTID>${acct}</BANKACCTFROM><BANKTRANLIST>` +
+    rows
+      .map(
+        ([id, d, a, n]) =>
+          `<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>${d}<TRNAMT>${a}<FITID>${id}<NAME>${n}</STMTTRN>`,
+      )
+      .join("") +
+    `</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+
+  it.each([
+    ["-45.00 DR", "USD", "45.00"],
+    ["-123,45", "EUR", "123.45"],
+    ["-1234,567", "KWD", "1234.567"],
+    ["-1 234,567", "KWD", "1234.567"],
+    ["-012,345", "KWD", "12.345"],
+    ["-0,005", "KWD", "0.005"],
+  ])("previews and posts %s %s once across statement formats", (cell, currency, amount) => {
+    seedSettings();
+    const files = [
+      `Date,Description,Amount\n2024-02-29,Shop,"${cell}"`,
+      `Date\tDescription\tAmount\n2024-02-29\tShop\t${cell}`,
+      ofx("1111", [["a", "20240229120000", cell, "Shop"]]).replace("USD", currency),
+    ];
+    for (const [i, content] of files.entries()) {
+      const input = { content, defaultCurrency: currency, bankConnectionSourceId: "bank-" + i };
+      expect(parseStatementRaw(db, input).transactions[0]).toMatchObject({
+        date: "2024-02-29",
+        amount: Number(amount),
+        isCharge: true,
+        currencyCode: currency,
+      });
+      expect(parseAndImportBankStatement(db, input)).toMatchObject({
+        importedTransactionsCount: 1,
+        createdExpensesCount: 1,
+      });
+      expect(parseAndImportBankStatement(db, input).skippedDuplicatesCount).toBe(1);
+    }
+    for (const table of ["bank_transactions", "expenses"]) {
+      expect(sqlite.prepare(`SELECT amount FROM ${table}`).pluck().all()).toEqual([
+        amount,
+        amount,
+        amount,
+      ]);
+    }
+  });
+
+  it("imports a grouped US deposit and a debit marked twice from a tab-separated file", () => {
+    const input = {
+      content: "Date\tDescription\tAmount\n2026-12-01\tDeposit\t1,234\n2026-12-02\tShop\t-45.00 DR",
+      defaultCurrency: "USD",
+    };
+    expect(parseAndImportBankStatement(db, input).createdExpensesCount).toBe(1);
+    expect(parseAndImportBankStatement(db, input).skippedDuplicatesCount).toBe(2);
+    expect(
+      sqlite.prepare("SELECT amount FROM bank_transactions ORDER BY id").pluck().all(),
+    ).toEqual(["-1234.00", "45.00"]);
+    expect(sqlite.prepare("SELECT amount FROM expenses").pluck().all()).toEqual(["45.00"]);
+  });
+
+  function rejectsStatement(content: string, error: RegExp) {
+    const input = { content, defaultCurrency: "KWD" };
+    expect(() => parseStatementRaw(db, input)).toThrow(error);
+    expect(() => parseAndImportBankStatement(db, input)).toThrow(error);
+    for (const table of ["bank_connections", "bank_transactions", "expenses"]) {
+      expect(sqlite.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+    }
+  }
+
+  it.each([
+    'Date,Description,Amount\n2026-01-01,Shop,"-12,345"',
+    'Date,Description,Amount\n2026-01-01,Shop,"KD. 12,345 CR."',
+    "Date\tDebit\tCredit\n2026-01-01\t12,345 DR.\tN.A.",
+    "Date\tAmount\n2026-01-01\t12,345\n2026-01-02\t1.234",
+    "Date\tAmount\n2026-01-01\t12,34\n2026-01-02\t1.23",
+    "Date\tDescription\tDebit\tCredit\tCurrency\n2026-01-01\tShop\t12,345\t\tKWD",
+    ofx("1111", [["a", "20260101", "-12,345", "Shop"]]).replace("USD", "KWD"),
+  ])("flags an ambiguous dinar amount before posting (%#)", (content) => {
+    rejectsStatement(content, /ambiguous/i);
+  });
+
+  it.each(["45.00 DR", "(45.00)", "45.00-"])("uses the parsed OFX sign of %s", (debit) => {
+    const content = ofx("1111", [
+      ["a", "20260101", debit, "Shop"],
+      ["b", "20260102", "100.00 CR", "Deposit"],
+    ]);
+    expect(parseStatementRaw(db, { content }).transactions.map((tx) => tx.isCharge)).toEqual([
+      true,
+      false,
+    ]);
+    expect(parseAndImportBankStatement(db, { content }).createdExpensesCount).toBe(1);
+  });
+
+  it.each([
+    ["20260415[-5:EST]", "2026-04-15"],
+    ["202604151200", "2026-04-15"],
+    ["20260415120000.000[-5:EST]", "2026-04-15"],
+    ["12/04/2026 09:15:00", "2026-12-04"],
+    ["02.12.2026 14:30", "2026-12-02"],
+    ["2026-12-04 9:15:00", "2026-12-04"],
+    ["2026.02.28", "2026-02-28"],
+    ["15-Jan-26", "2026-01-15"],
+    ["04-Dec-26", "2026-12-04"],
+    ["Feb 29, 24", "2024-02-29"],
+    ["15/Jan/2026", "2026-01-15"],
+    ["Feb. 29, 2024", "2024-02-29"],
+    ["Sept 15, 2026", "2026-09-15"],
+    ["15 Sept 2026", "2026-09-15"],
+    ["Tue, 15 Sep 2026 12:00:00 GMT", "2026-09-15"],
+    ["2026-Jan-15", "2026-01-15"],
+    ["15-Jan-99", "1999-01-15"],
+  ])("keeps the posting day %s in CSV and OFX", (date, expected) => {
+    for (const content of [
+      'Date,Description,Amount\n"' + date + '",Shop,-1',
+      ofx("1111", [["a", date, "-1", "Shop"]]),
+    ]) {
+      expect(parseStatementRaw(db, { content }).transactions[0].date).toBe(expected);
+    }
+  });
+
+  it.each([
+    "2026-02-31",
+    "31.02.2026",
+    "02/31/2026",
+    "2026/02/31",
+    "Feb 31 2026",
+    "31 February 2026",
+    "29-Feb-26",
+    "2026.02.29 9:15",
+    "31 Sept 2026",
+    "31/02/2026",
+  ])("rejects invalid date %s before writing any rows", (date) => {
+    rejectsStatement(
+      `Date,Description,Amount\n2026-01-01,Shop,-2\n${date},Supplies,-1`,
+      /invalid date/i,
+    );
+  });
+
+  it.each([
+    ["an empty-date footer", ",Total debits,-120.00"],
+    ["a Pending row", "Pending,Card hold,-9.99"],
+  ])("skips %s instead of failing the import", (_label, row) => {
+    const input = { content: `Date,Description,Amount\n2026-01-05,Shop,-2\n${row}` };
+    expect(parseStatementRaw(db, input).transactions).toHaveLength(1);
+    expect(parseAndImportBankStatement(db, input).importedTransactionsCount).toBe(1);
+    expect(sqlite.prepare("SELECT count(*) FROM bank_transactions").pluck().get()).toBe(1);
+  });
+
+  it("rejects impossible OFX days", () => {
+    rejectsStatement(ofx("1111", [["a", "20260231", "-1", "Shop"]]), /invalid date/i);
+  });
+
+  it.each(["29.02.24", "02/29/2024", "2024/02/29", "Feb 29 2024", "29 February 2024"])(
+    "keeps leap day %s",
+    (date) => {
+      const input = { content: `Date,Description,Amount\n${date},Shop,-1` };
+      expect(parseStatementRaw(db, input).transactions[0].date).toBe("2024-02-29");
+      parseAndImportBankStatement(db, input);
+      expect(sqlite.prepare("SELECT date FROM bank_transactions").pluck().get()).toBe("2024-02-29");
+    },
+  );
+
+  // A shop's refund on the day of the purchase has the same day, amount and name as the charge.
+  const charge: [string, string, string, string] = ["a", "20261210", "-49.99", "ACME CLOUD"];
+  const refund: [string, string, string, string] = ["b", "20261210", "49.99", "ACME CLOUD"];
+  const lines = () =>
+    sqlite
+      .prepare("SELECT amount, matched_expense_source_id IS NOT NULL FROM bank_transactions")
+      .raw()
+      .all();
+
+  it.each([
+    ["OFX", ofx("1111", [charge]), ofx("1111", [refund, charge])],
+    [
+      "OFX without the bank's ids",
+      ofx("1111", [charge]).replaceAll(/<FITID>\w/g, ""),
+      ofx("1111", [refund, charge]).replaceAll(/<FITID>\w/g, ""),
+    ],
+    [
+      "CSV",
+      "Date,Description,Amount\n2026-12-10,Acme Cloud,-49.99",
+      "Date,Description,Amount\n2026-12-10,Acme Cloud,49.99\n2026-12-10,Acme Cloud,-49.99",
+    ],
+  ])("imports a same-day refund that comes in a later file: %s", (_format, first, later) => {
+    parseAndImportBankStatement(db, { content: first });
+    expect(parseAndImportBankStatement(db, { content: later })).toMatchObject({
+      importedTransactionsCount: 1,
+      createdExpensesCount: 0,
+      skippedDuplicatesCount: 1,
+    });
+    expect(lines()).toEqual([
+      ["49.99", 1],
+      ["-49.99", 0],
+    ]);
+    // Either file again adds nothing.
+    for (const content of [first, later])
+      expect(parseAndImportBankStatement(db, { content }).importedTransactionsCount).toBe(0);
+  });
+
+  it("sees a CSV imported with the other plus/minus choice", () => {
+    const content =
+      "Date,Description,Amount\n2026-12-01,Old Shop,-3.00\n2026-12-10,Coffee Shop,-4.50\n2026-12-11,Client Deposit,500.00";
+    const importFrom = "2026-12-05";
+    const preview = (amountSign: "positive-in" | "positive-out") =>
+      parseStatementRaw(db, { content, amountSign }).transactions;
+    expect(importedOtherWayAround(preview("positive-in"), importFrom)).toBe(false);
+    parseAndImportBankStatement(db, { content, amountSign: "positive-in", importFrom });
+    expect(importedOtherWayAround(preview("positive-in"), importFrom)).toBe(false);
+    expect(importedOtherWayAround(preview("positive-out"), importFrom)).toBe(true);
+    // Leaving only one row in range doesn't warn.
+    expect(importedOtherWayAround(preview("positive-out"), "2026-12-11")).toBe(false);
+    // All rows imported without a start date also warns when flipped.
+    parseAndImportBankStatement(db, { content, amountSign: "positive-in" });
+    expect(importedOtherWayAround(preview("positive-out"), null)).toBe(true);
+  });
+
+  it("doesn't warn on a mixed file, and still warns on a file of two or more same-day refunds", () => {
+    const conn = "conn-1";
+    const rows = (...items: string[]) => ["Date,Description,Amount", ...items].join("\n");
+    parseAndImportBankStatement(db, {
+      bankConnectionSourceId: conn,
+      content: rows(
+        "2026-12-10,Acme Cloud,-49.99",
+        "2026-12-11,Office Supply,-19.50",
+        "2026-12-12,Coffee Shop,-4.50",
+      ),
+    });
+    // Two same-day refunds only (CSV and OFX): both match their charges with direction reversed.
+    const refundsCsv = rows("2026-12-10,Acme Cloud,49.99", "2026-12-11,Office Supply,19.50");
+    expect(
+      importedOtherWayAround(
+        parseStatementRaw(db, {
+          bankConnectionSourceId: conn,
+          content: refundsCsv,
+          amountSign: "positive-in",
+        }).transactions,
+        null,
+      ),
+    ).toBe(true);
+    const refundsOfx = ofx("1111", [
+      ["r1", "20261210", "49.99", "Acme Cloud"],
+      ["r2", "20261211", "19.50", "Office Supply"],
+    ]).replaceAll("<TRNTYPE>DEBIT", "<TRNTYPE>CREDIT");
+    expect(
+      importedOtherWayAround(
+        parseStatementRaw(db, { bankConnectionSourceId: conn, content: refundsOfx }).transactions,
+        null,
+      ),
+    ).toBe(true);
+    // Mixed: one swapped refund, one already-imported charge, one brand-new row.
+    const mixed = rows(
+      "2026-12-10,Acme Cloud,49.99",
+      "2026-12-12,Coffee Shop,-4.50",
+      "2026-12-13,New Vendor,-20.00",
+    );
+    const mixedPreview = parseStatementRaw(db, {
+      bankConnectionSourceId: conn,
+      content: mixed,
+      amountSign: "positive-in",
+    });
+    expect(importedOtherWayAround(mixedPreview.transactions, null)).toBe(false);
+    expect(
+      parseAndImportBankStatement(db, {
+        bankConnectionSourceId: conn,
+        content: mixed,
+        amountSign: "positive-in",
+      }),
+    ).toMatchObject({ importedTransactionsCount: 2, skippedDuplicatesCount: 1 });
+  });
+
+  it("doesn't take a refund, alone or beside other rows, for the other plus/minus choice", () => {
+    const rows = (...amounts: string[]) =>
+      ["Date,Description,Amount", ...amounts.map((a) => `2026-12-10,${a}`)].join("\n");
+    parseAndImportBankStatement(db, { content: rows("Acme Cloud,-49.99") });
+    for (const content of [
+      rows("Acme Cloud,49.99"),
+      rows("Acme Cloud,49.99", "Acme Cloud,-49.99"),
+      rows("Acme Cloud,49.99", "Coffee Shop,-4.50"),
+    ]) {
+      const { transactions } = parseStatementRaw(db, {
+        content,
+        amountSign: "positive-in",
+      });
+      expect(transactions[0]).toMatchObject({ isDuplicate: false, isOppositeImported: true });
+      expect(importedOtherWayAround(transactions, null)).toBe(false);
+    }
+  });
+
+  it("matches an expense entered by hand to the charge, not to its refund", () => {
+    sqlite.exec(
+      "INSERT INTO expenses (source_id, vendor, date, amount, currency_code, visibility_state, raw_json) VALUES ('7', 'Acme Cloud', '2026-12-10', '49.99', 'USD', 0, '{}')",
+    );
+    parseAndImportBankStatement(db, { content: ofx("1111", [charge, refund]) });
+    expect(lines()).toEqual([
+      ["49.99", 1],
+      ["-49.99", 0],
+    ]);
+  });
+
+  it("keeps a charge and refund separate when they share a made-up id in one account", () => {
+    const csvCharge = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,49.99,";
+    const csvRefund = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,,49.99";
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-1" });
+    parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-1" });
+    const refundPreview = parseStatementRaw(db, {
+      content: csvRefund,
+      bankConnectionSourceId: "conn-1",
+    });
+    expect(refundPreview.transactions[0]).toMatchObject({
+      isDuplicate: true,
+      matchedExpenseSourceId: null,
+    });
+    // OFX without bank ids omits the merchant, so a third file's charge at the same line matches
+    // the first charge in preview just as import skips it.
+    const noId = (amount: string, name: string) =>
+      ofx("1111", [["a", "20261210", amount, name]]).replaceAll(/<FITID>\w/g, "");
+    parseAndImportBankStatement(db, {
+      content: noId("-49.99", "SHOP A"),
+      bankConnectionSourceId: "conn-2",
+    });
+    parseAndImportBankStatement(db, {
+      content: noId("49.99", "SHOP B"),
+      bankConnectionSourceId: "conn-2",
+    });
+    expect(
+      parseStatementRaw(db, {
+        content: noId("-49.99", "SHOP C"),
+        bankConnectionSourceId: "conn-2",
+      }).transactions[0].isDuplicate,
+    ).toBe(true);
+  });
+
+  it("imports a second account's same-day refund when both accounts share a made-up id", () => {
+    const csvCharge = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,49.99,";
+    const csvRefund = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,,49.99";
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-a" });
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-b" });
+    expect(
+      parseStatementRaw(db, { content: csvRefund, bankConnectionSourceId: "conn-b" })
+        .transactions[0].isDuplicate,
+    ).toBe(false);
+    expect(
+      parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 1, skippedDuplicatesCount: 0 });
+    expect(
+      parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 0, skippedDuplicatesCount: 1 });
+    expect(
+      parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 0, skippedDuplicatesCount: 1 });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT amount FROM bank_transactions WHERE bank_connection_source_id = 'conn-b' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(["49.99", "-49.99"]);
+  });
+
+  // Was a bug (critical): bank_transactions.source_id was the bare FITID, which is only unique per
+  // account. A second account's statement reusing a FITID was "matched" to the first account's
+  // expense, the insert hit onConflictDoNothing, and the summary still counted it as imported.
+  it("keeps FITIDs per account: another account's statement may reuse them", () => {
+    seedSettings();
+    const first = parseAndImportBankStatement(db, {
+      content: ofx("1111", [
+        ["QA0001", "20261210", "-4.50", "ACME COFFEE"],
+        ["QA0002", "20261211", "-12.00", "PAPER CO"],
+      ]),
+      filename: "a.ofx",
+      bankConnectionSourceId: "conn-a",
+    });
+    expect(first.importedTransactionsCount).toBe(2);
+
+    const second = parseAndImportBankStatement(db, {
+      content: ofx("2222", [["QA0001", "20261214", "-880.00", "NORTHSTAR OFFICE RENTALS"]]),
+      filename: "b.ofx",
+      bankConnectionSourceId: "conn-b",
+    });
+    expect(second.importedTransactionsCount).toBe(1);
+    expect(second.createdExpensesCount).toBe(1);
+    const rows = sqlite
+      .prepare(
+        "SELECT bank_connection_source_id AS conn, amount, matched_expense_source_id AS exp FROM bank_transactions ORDER BY id",
+      )
+      .all() as Array<{ conn: string; amount: string; exp: string | null }>;
+    expect(rows.map((r) => [r.conn, r.amount])).toEqual([
+      ["conn-a", "4.50"],
+      ["conn-a", "12.00"],
+      ["conn-b", "880.00"],
+    ]);
+    const rental = sqlite
+      .prepare("SELECT vendor, amount FROM expenses WHERE source_id = ?")
+      .get(rows[2].exp) as { amount: string };
+    expect(rental.amount).toBe("880.00");
+    expect(sqlite.prepare("SELECT count(*) AS n FROM expenses").get()).toEqual({ n: 3 });
+
+    // Re-importing either statement adds nothing and says so (it was "4 new, 1 duplicate" before).
+    const again = parseAndImportBankStatement(db, {
+      content: ofx("1111", [
+        ["QA0001", "20261210", "-4.50", "ACME COFFEE"],
+        ["QA0002", "20261211", "-12.00", "PAPER CO"],
+      ]),
+      filename: "a.ofx",
+      bankConnectionSourceId: "conn-a",
+    });
+    expect(again).toMatchObject({
+      importedTransactionsCount: 0,
+      createdExpensesCount: 0,
+      skippedDuplicatesCount: 2,
+    });
+    const againB = parseAndImportBankStatement(db, {
+      content: ofx("2222", [["QA0001", "20261214", "-880.00", "NORTHSTAR OFFICE RENTALS"]]),
+      filename: "b.ofx",
+      bankConnectionSourceId: "conn-b",
+    });
+    expect(againB).toMatchObject({ importedTransactionsCount: 0, skippedDuplicatesCount: 1 });
+    expect(sqlite.prepare("SELECT count(*) AS n FROM bank_transactions").get()).toEqual({ n: 3 });
+  });
+
+  // Was a bug (minor): the categorizer dry run counted matched transactions whose prediction was
+  // "no category" as "unmatched bank transactions that would be categorized", on every run.
+  it("the categorizer dry run only counts transactions it still has work for", () => {
+    seedSettings();
+    parseAndImportBankStatement(db, {
+      content: ofx("1111", [
+        ["QA0001", "20261210", "-4.50", "ACME COFFEE"],
+        ["QA0002", "20261211", "-12.00", "PAPER CO"],
+      ]),
+      filename: "a.ofx",
+      bankConnectionSourceId: "conn-a",
+    });
+    expect(runExpenseCategorizer(db, { dryRun: true }).bankTransactionsCategorized).toBe(0);
+  });
+
+  it("the categorizer dry run says what the run then does to bank transactions", () => {
+    seedSettings();
+    // Imported without making expenses: a charge, a transfer (held for review) and a deposit.
+    parseAndImportBankStatement(db, {
+      content: ofx("1111", [
+        ["QA0001", "20261210", "-4.50", "ACME COFFEE"],
+        ["QA0002", "20261211", "-200.00", "ONLINE TRANSFER TO SAVINGS"],
+        ["QA0003", "20261212", "75.00", "DEPOSIT"],
+      ]),
+      filename: "a.ofx",
+      bankConnectionSourceId: "conn-a",
+      autoConvertExpenses: false,
+    });
+    const amounts = () =>
+      sqlite.prepare("SELECT amount FROM bank_transactions ORDER BY id").pluck().all();
+    const before = amounts();
+    const counts = { categorizedCount: 0, bankTransactionsCategorized: 1, createdExpensesCount: 1 };
+    expect(runExpenseCategorizer(db, { dryRun: true })).toMatchObject(counts);
+    expect(sqlite.prepare("SELECT count(*) FROM expenses").pluck().get()).toBe(0);
+    expect(runExpenseCategorizer(db)).toMatchObject(counts);
+    expect(sqlite.prepare("SELECT vendor, amount FROM expenses").all()).toHaveLength(1);
+    expect(amounts()).toEqual(before);
+    // The transfer still waits for review, but there's nothing left to apply.
+    expect(runExpenseCategorizer(db, { dryRun: true })).toMatchObject({
+      bankTransactionsCategorized: 0,
+      createdExpensesCount: 0,
+    });
+  });
+
+  const typedOfx = (rows: Array<[type: string, amount: string, name: string]>) =>
+    `OFXHEADER:100\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD<BANKACCTFROM><BANKID>111<ACCTID>3333</BANKACCTFROM><BANKTRANLIST>` +
+    rows
+      .map(
+        ([t, a, n], i) =>
+          `<STMTTRN><TRNTYPE>${t}<DTPOSTED>20261218<TRNAMT>${a}<FITID>T${i}<NAME>${n}</STMTTRN>`,
+      )
+      .join("") +
+    `</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+
+  const directions = (rows: Array<{ isCharge: boolean; amount: number }>) =>
+    rows.map((t) => [t.isCharge ? "out" : "in", Math.abs(t.amount)]);
+
+  // Was a bug: anything that wasn't CREDIT/PAYMENT/DEP was a charge, whatever TRNAMT's sign said.
+  it("OFX: the TRNAMT sign decides the direction for every transaction type", () => {
+    seedSettings();
+    const parsed = parseStatementRaw(db, {
+      content: typedOfx([
+        ["XFER", "660.00", "TRANSFER FROM SAVINGS"],
+        ["INT", "1.25", "INTEREST"],
+        ["DIRECTDEP", "2500.00", "ACME INC PAYROLL"],
+        ["XFER", "-200.00", "TRANSFER TO SAVINGS"],
+        ["PAYMENT", "-75.00", "NORTHWIND UTILITIES"],
+        ["CREDIT", "-5.00", "REVERSAL"],
+      ]),
+      filename: "s.ofx",
+    });
+    expect(directions(parsed.transactions)).toEqual([
+      ["in", 660],
+      ["in", 1.25],
+      ["in", 2500],
+      ["out", 200],
+      ["out", 75],
+      ["out", 5],
+    ]);
+  });
+
+  it("OFX: a file whose amounts are all positive falls back to the transaction type", () => {
+    seedSettings();
+    const parsed = parseStatementRaw(db, {
+      content: typedOfx([
+        ["DEBIT", "4.50", "ACME COFFEE"],
+        ["DEP", "660.00", "ACME INC"],
+        ["INT", "1.25", "INTEREST"],
+        ["PAYMENT", "50.00", "PAYMENT THANK YOU"],
+      ]),
+      filename: "s.ofx",
+    });
+    expect(directions(parsed.transactions)).toEqual([
+      ["out", 4.5],
+      ["in", 660],
+      ["in", 1.25],
+      ["in", 50],
+    ]);
+  });
+
+  // The QA repro: a deposit in a signed Amount column was stored as money out.
+  it("CSV: a positive amount imports as money in and doesn't become an expense", () => {
+    seedSettings();
+    const result = parseAndImportBankStatement(db, {
+      content:
+        "Date,Description,Amount\n2026-12-18,Deposit Acme Inc,660.00\n2026-12-18,Northwind Supplies,-105.00\n",
+      filename: "statement.csv",
+      bankConnectionSourceId: "conn-csv",
+    });
+    expect(result.importedTransactionsCount).toBe(2);
+    expect(result.createdExpensesCount).toBe(1);
+    const rows = sqlite
+      .prepare("SELECT description, amount FROM bank_transactions ORDER BY id")
+      .all();
+    expect(rows).toEqual([
+      { description: "Deposit Acme Inc", amount: "-660.00" },
+      { description: "Northwind Supplies", amount: "105.00" },
+    ]);
+  });
+
+  it("CSV: the sign convention can be chosen", () => {
+    seedSettings();
+    const parsed = parseStatementRaw(db, {
+      content: "Date,Description,Amount\n2026-12-18,Acme Coffee,4.50\n2026-12-19,Payment,-50.00\n",
+      filename: "card.csv",
+      amountSign: "positive-out",
+    });
+    expect(parsed.amountSign).toBe("positive-out");
+    expect(directions(parsed.transactions)).toEqual([
+      ["out", 4.5],
+      ["in", 50],
+    ]);
+  });
+
+  it("does not sync a different connection when the requested one is missing", async () => {
+    await expect(syncBankConnection(db, "nope")).rejects.toThrow(/not found/);
+  });
+});
+
+describe("SimpleFIN", () => {
+  it("refuses to connect without an encryption key", async () => {
+    configureBankingEnv({});
+    await expect(
+      connectSimpleFin(db, { accessUrl: "https://u:p@bridge.simplefin.org/simplefin" }),
+    ).rejects.toThrow(/SETTINGS_ENCRYPTION_KEY/);
+  });
+
+  it("rejects non-SimpleFIN, internal and plain-http URLs without fetching", async () => {
+    configureBankingEnv({ SETTINGS_ENCRYPTION_KEY: "test-key" });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const accessUrl of [
+      "http://bridge.simplefin.org/simplefin",
+      "https://169.254.169.254/latest",
+      "https://localhost:8080/admin",
+      "https://evil.example.com/simplefin",
+    ]) {
+      await expect(connectSimpleFin(db, { accessUrl })).rejects.toThrow();
+    }
+    const setupToken = Buffer.from("https://127.0.0.1/claim").toString("base64");
+    await expect(connectSimpleFin(db, { setupToken })).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stores the access URL encrypted and never in raw_json, and hides upstream errors", async () => {
+    configureBankingEnv({ SETTINGS_ENCRYPTION_KEY: "test-key" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              accounts: [
+                { id: "a1", name: "Checking", currency: "USD", balance: "10", transactions: [] },
+              ],
+            }),
+            {
+              status: 200,
+            },
+          ),
+      ),
+    );
+    const accessUrl = "https://user:pass@bridge.simplefin.org/simplefin";
+    await connectSimpleFin(db, { accessUrl });
+    const conn = sqlite.prepare("SELECT raw_json FROM bank_connections").get() as {
+      raw_json: string;
+    };
+    expect(conn.raw_json).not.toContain("pass");
+    const cred = sqlite
+      .prepare("SELECT encryption, payload FROM bank_connection_credentials")
+      .get() as {
+      encryption: string;
+      payload: string;
+    };
+    expect(cred.encryption).toBe("aes-256-gcm");
+    expect(cred.payload).not.toContain("pass");
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("internal secret detail", { status: 500 })),
+    );
+    const err = await syncBankConnection(db, "simplefin-a1").catch((e: Error) => e);
+    expect(String(err)).toMatch(/HTTP 500/);
+    expect(String(err)).not.toContain("internal secret detail");
+    errorSpy.mockRestore();
+  });
+});
+
+describe("bank dates use the business timezone", () => {
+  it("dates a SimpleFIN transaction posted in the evening on the business's local day", async () => {
+    // 2026-03-01 23:30 in New York is 2026-03-02 04:30 UTC.
+    seedSettings({ settings: { business: { timezone: "America/New_York" } } });
+    configureBankingEnv({ SETTINGS_ENCRYPTION_KEY: "test-key" });
+    const posted = Date.UTC(2026, 2, 2, 4, 30) / 1000;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              accounts: [
+                {
+                  id: "a1",
+                  name: "Checking",
+                  currency: "USD",
+                  balance: "10",
+                  transactions: [{ id: "t1", posted, amount: "-12.00", description: "Coffee" }],
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      ),
+    );
+    await connectSimpleFin(db, { accessUrl: "https://user:pass@bridge.simplefin.org/simplefin" });
+    const tx = sqlite.prepare("SELECT date FROM bank_transactions").get() as { date: string };
+    expect(tx.date).toBe("2026-03-01");
+  });
+});
+
+describe("Plaid sync", () => {
+  type Tx = {
+    transaction_id: string;
+    account_id: string;
+    date: string;
+    name: string;
+    amount: number;
+    iso_currency_code: string;
+    pending: boolean;
+    pending_transaction_id?: string;
+  };
+  const tx = (id: string, amount: number, more: Partial<Tx> = {}): Tx => ({
+    transaction_id: id,
+    account_id: "acc1",
+    date: "2026-12-01",
+    name: `Shop ${id}`,
+    amount,
+    iso_currency_code: "USD",
+    pending: false,
+    ...more,
+  });
+
+  /** Plaid's /transactions/sync over a list of updates: the cursor is how many the caller has seen. */
+  function fakePlaid() {
+    const updates: Array<{ added: Tx } | { removed: string }> = [];
+    const syncCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const path = new URL(url).pathname;
+        const body = JSON.parse(String(init.body)) as { cursor?: string; count?: number };
+        if (path === "/item/public_token/exchange")
+          return Response.json({ access_token: "access-sandbox-1", item_id: "item1" });
+        if (path === "/accounts/get")
+          return Response.json({
+            accounts: [
+              {
+                account_id: "acc1",
+                name: "Checking",
+                balances: { current: 100, iso_currency_code: "USD" },
+              },
+            ],
+          });
+        if (path !== "/transactions/sync")
+          return Response.json({ error_code: "NOT_FOUND" }, { status: 404 });
+        syncCalls.push(body.cursor ?? "");
+        const start = Number(body.cursor ?? 0);
+        // Plaid may send fewer than `count`; 100 a page makes 150 updates take two.
+        const page = updates.slice(start, start + Math.min(body.count ?? 100, 100));
+        const end = start + page.length;
+        return Response.json({
+          added: page.flatMap((u) => ("added" in u ? [u.added] : [])),
+          modified: [],
+          removed: page.flatMap((u) => ("removed" in u ? [{ transaction_id: u.removed }] : [])),
+          next_cursor: String(end),
+          has_more: end < updates.length,
+        });
+      }),
+    );
+    return { updates, syncCalls };
+  }
+
+  const count = (table: string) =>
+    (sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+
+  it("gets every transaction, keeps up with new ones, and imports a pending charge once it posts", async () => {
+    seedSettings({}, { currency: "USD" });
+    configureBankingEnv({
+      SETTINGS_ENCRYPTION_KEY: "test-key",
+      PLAID_CLIENT_ID: "client",
+      PLAID_SECRET: "secret",
+    });
+    const { updates, syncCalls } = fakePlaid();
+    for (let i = 1; i <= 150; i++) updates.push({ added: tx(`t${i}`, i) });
+
+    // More than one page of history on the first sync.
+    await exchangePlaidPublicToken(db, { publicToken: "public-sandbox-1" });
+    expect(count("bank_transactions")).toBe(150);
+    expect(syncCalls).toEqual(["", "100"]);
+
+    // A new charge and a pending one: the new one arrives, the pending one waits.
+    updates.push({ added: tx("t151", 5) }, { added: tx("p1", 20, { pending: true }) });
+    await syncBankConnection(db, "plaid-acc1");
+    expect(syncCalls.at(-1)).toBe("150"); // from the saved cursor, not from the start
+    expect(count("bank_transactions")).toBe(151);
+    expect(
+      sqlite.prepare("SELECT 1 FROM bank_transactions WHERE source_id = 'plaid-tx-p1'").get(),
+    ).toBeUndefined();
+
+    // It posts (Plaid removes the pending id and adds the posted one): one transaction, one expense.
+    updates.push({ removed: "p1" }, { added: tx("t-p1", 22, { pending_transaction_id: "p1" }) });
+    await syncBankConnection(db, "plaid-acc1");
+    expect(count("bank_transactions")).toBe(152);
+    expect(count("expenses")).toBe(152);
+  });
+
+  it("doesn't import a posted charge twice when its pending one was imported before", async () => {
+    seedSettings({}, { currency: "USD" });
+    configureBankingEnv({
+      SETTINGS_ENCRYPTION_KEY: "test-key",
+      PLAID_CLIENT_ID: "client",
+      PLAID_SECRET: "secret",
+    });
+    const { updates } = fakePlaid();
+    await exchangePlaidPublicToken(db, { publicToken: "public-sandbox-1" });
+    // A pending charge imported by an earlier version, which took pending ones too.
+    sqlite
+      .prepare(
+        "INSERT INTO bank_transactions (source_id, bank_connection_source_id, date, description, amount, currency_code, status, raw_json) VALUES ('plaid-tx-p2', 'plaid-acc1', '2026-12-01', 'Cafe', '9.00', 'USD', 'unmatched', '{}')",
+      )
+      .run();
+    updates.push({ removed: "p2" }, { added: tx("t-p2", 9, { pending_transaction_id: "p2" }) });
+    await syncBankConnection(db, "plaid-acc1");
+    expect(sqlite.prepare("SELECT source_id FROM bank_transactions").all()).toEqual([
+      { source_id: "plaid-tx-p2" },
+    ]);
+  });
+
+  it("syncs 300 transactions and their expenses (Durable Object SQLite's 100-parameter limit)", async () => {
+    seedSettings({}, { currency: "USD" });
+    configureBankingEnv({
+      SETTINGS_ENCRYPTION_KEY: "test-key",
+      PLAID_CLIENT_ID: "client",
+      PLAID_SECRET: "secret",
+    });
+    const { updates } = fakePlaid();
+    for (let i = 1; i <= 300; i++) updates.push({ added: tx(`t${i}`, i) });
+    await exchangePlaidPublicToken(db, { publicToken: "public-sandbox-1" });
+    expect(count("bank_transactions")).toBe(300);
+    expect(count("expenses")).toBe(300);
+    // A second sync over the same history changes nothing.
+    await syncBankConnection(db, "plaid-acc1");
+    expect(count("bank_transactions")).toBe(300);
+  });
+
+  it("stops when Plaid says there's more but sends the same cursor", async () => {
+    seedSettings({}, { currency: "USD" });
+    configureBankingEnv({
+      SETTINGS_ENCRYPTION_KEY: "test-key",
+      PLAID_CLIENT_ID: "client",
+      PLAID_SECRET: "secret",
+    });
+    fakePlaid();
+    await exchangePlaidPublicToken(db, { publicToken: "public-sandbox-1" });
+    // The first sync above saved cursor "0"; Plaid answers with it again.
+    const stuck = vi.fn(async () =>
+      Response.json({
+        added: [tx("t1", 1)],
+        removed: [],
+        modified: [],
+        next_cursor: "0",
+        has_more: true,
+      }),
+    );
+    vi.stubGlobal("fetch", stuck);
+    await expect(syncBankConnection(db, "plaid-acc1")).rejects.toThrow(/without a new cursor/);
+    expect(stuck).toHaveBeenCalledTimes(1);
+    expect(count("bank_transactions")).toBe(0);
+  });
+});

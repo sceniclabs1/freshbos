@@ -1,0 +1,680 @@
+import AxeBuilder from "@axe-core/playwright";
+import type { Page, TestInfo } from "@playwright/test";
+import {
+  api,
+  create,
+  createClient,
+  createInvoice,
+  expect,
+  test,
+  today,
+  uniq,
+  signInToPortal,
+} from "./helpers";
+
+/**
+ * Automated accessibility checks (issue #414): axe-core on the key pages, open dialogs and menus,
+ * and the signed-out pages. Any `serious` or `critical` WCAG 2.2 A/AA violation fails the test;
+ * `moderate` and `minor` ones are logged and attached to the report. Headings must not skip a
+ * level either (axe `heading-order`, issue #415).
+ */
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const FAILING_IMPACTS = new Set(["serious", "critical"]);
+
+async function expectNoSeriousViolations(page: Page, label: string, testInfo: TestInfo) {
+  // Let data and fonts settle so axe sees the finished page, not a loading state.
+  await page.waitForLoadState("networkidle").catch(() => {});
+  const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  // heading-order is an axe best practice (not tagged WCAG), so it's checked on its own.
+  const headings = await new AxeBuilder({ page }).withRules(["heading-order"]).analyze();
+  const describe = (v: (typeof results.violations)[number]) =>
+    `${v.impact} ${v.id}: ${v.help}\n${v.nodes
+      .slice(0, 5)
+      .map((n) => `    ${n.target.join(" ")}  ${n.failureSummary?.split("\n").join(" ") ?? ""}`)
+      .join("\n")}`;
+  const failing = [
+    ...results.violations.filter((v) => FAILING_IMPACTS.has(v.impact ?? "")),
+    ...headings.violations,
+  ];
+  const other = results.violations.filter((v) => !FAILING_IMPACTS.has(v.impact ?? ""));
+  if (other.length) {
+    const text = other.map(describe).join("\n");
+    console.log(`[a11y] ${label}: ${other.length} moderate/minor\n${text}`);
+    await testInfo.attach(`axe ${label} (moderate)`, { body: text, contentType: "text/plain" });
+  }
+  expect.soft(failing.map(describe), `${label} (${page.url()})`).toEqual([]);
+}
+
+/** Opens `path` and waits for its main heading (pages render client-side after the shell). */
+async function visit(page: Page, path: string) {
+  await page.goto(path);
+  await expect(page.getByRole("heading", { level: 1 }).first(), path).toBeVisible();
+}
+
+test("owner pages have no serious accessibility violations", async ({ page }, testInfo) => {
+  test.setTimeout(240_000);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 450);
+  const project = await create(page, "projects", {
+    title: uniq("Website redesign"),
+    clientSourceId: client.sourceId,
+    projectType: "hourly_rate",
+    billingMethod: "project_rate",
+    rateAmount: 90,
+  });
+
+  // Two lines, so the editor shows each line's reorder handle (#518).
+  const estimate = await create(page, "estimates", {
+    clientSourceId: client.sourceId,
+    lines: [
+      { name: "Consulting", qty: 1, unitCost: 100 },
+      { name: "Hosting", qty: 2, unitCost: 25 },
+    ],
+  });
+
+  const pages = [
+    "/",
+    "/invoices",
+    "/invoices/new",
+    `/invoices/${invoice.sourceId}`,
+    `/invoices/${invoice.sourceId}/edit`,
+    `/estimates/${estimate.sourceId}/edit`,
+    "/estimates",
+    "/clients",
+    `/clients/${client.sourceId}`,
+    "/clients/new",
+    "/expenses",
+    "/expenses/new",
+    "/payments",
+    "/payments/online",
+    "/journal-entries",
+    "/reports",
+    "/reports/profit-loss",
+    `/projects/${project.sourceId ?? project.id}`,
+    "/time-tracking",
+    "/accounting",
+    "/settings",
+    "/settings/business",
+    "/settings/payments",
+    "/items",
+    "/bills",
+    "/vendors",
+    "/mileage",
+    "/banking",
+    "/team-members",
+  ];
+  for (const path of pages) {
+    await visit(page, path);
+    await expectNoSeriousViolations(page, path, testInfo);
+  }
+});
+
+test("open dialogs and menus have no serious accessibility violations", async ({
+  page,
+}, testInfo) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 120);
+  await visit(page, `/invoices/${invoice.sourceId}`);
+
+  await page.getByRole("button", { name: "More Actions" }).first().click();
+  await expect(page.getByRole("button", { name: "More Actions" }).first()).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  await expectNoSeriousViolations(page, "More Actions menu", testInfo);
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "Send..." }).click();
+  const send = page.getByRole("dialog", { name: /^Send Invoice/ });
+  await expect(send).toBeVisible();
+  await expectNoSeriousViolations(page, "Send email dialog", testInfo);
+  await page.keyboard.press("Escape");
+  await expect(send).toBeHidden();
+
+  await page.getByRole("button", { name: "Apply Credit" }).click();
+  const apply = page.getByRole("dialog", { name: /^Apply Credit to Invoice/ });
+  await expect(apply).toBeVisible();
+  await expectNoSeriousViolations(page, "Apply Credit dialog", testInfo);
+  await page.keyboard.press("Escape");
+
+  // The editor's Edit Client and Create Tax dialogs (#519).
+  await visit(page, `/invoices/${invoice.sourceId}/edit`);
+  await page.getByRole("button", { name: "Edit Client" }).click();
+  const editClient = page.getByRole("dialog", { name: "Edit Client" });
+  await expect(editClient).toBeVisible();
+  await expectNoSeriousViolations(page, "Edit Client dialog", testInfo);
+  await page.keyboard.press("Escape");
+  await expect(editClient).toBeHidden();
+  await page
+    .getByRole("combobox", { name: "Tax", exact: true })
+    .first()
+    .selectOption({ label: "+ Create Tax" });
+  const createTax = page.getByRole("dialog", { name: "Create Tax" });
+  await expect(createTax).toBeVisible();
+  await expectNoSeriousViolations(page, "Create Tax dialog", testInfo);
+
+  // A report's Settings panel: its Apply button only shows there.
+  await visit(page, "/reports/profit-loss");
+  await page.getByRole("button", { name: "Report Settings" }).click();
+  await expect(page.getByRole("dialog", { name: "Report Settings" })).toBeVisible();
+  await expectNoSeriousViolations(page, "Report Settings panel", testInfo);
+});
+
+test("forms name their fields and icon buttons for a screen reader", async ({ page }, testInfo) => {
+  const client = await createClient(page);
+  const project = await create(page, "projects", {
+    title: uniq("Website redesign"),
+    clientSourceId: client.sourceId,
+  });
+  const dialog = page.getByRole("dialog");
+  const button = (name: string | RegExp) => page.getByRole("button", { name }).first();
+
+  await visit(page, "/journal-entries");
+  await button("New Journal Entry").click();
+  await expect(dialog).toBeVisible();
+  // Remove line buttons appear from the third line on.
+  await button("Add Line").click();
+  await expect(dialog.getByRole("button", { name: "Remove line 1" })).toBeVisible();
+  await expectNoSeriousViolations(page, "New Journal Entry", testInfo);
+  await dialog.getByLabel("Line 2 description").fill("Second line");
+  await dialog.getByLabel("Line 3 description").fill("Third line");
+  await dialog.getByRole("button", { name: "Remove line 2" }).click();
+  await expect(dialog.getByLabel("Line 2 description")).toHaveValue("Third line");
+
+  await visit(page, "/accounts");
+  await button("New Account").click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "New Account", testInfo);
+
+  await visit(page, "/vendors");
+  await button("New Vendor").click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "New Vendor", testInfo);
+
+  await page.goto("/expenses?receipt=1");
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "Upload Receipt", testInfo);
+
+  await visit(page, "/projects");
+  const row = page.getByRole("row").filter({ hasText: project.title });
+  await row.getByRole("button", { name: "More Actions" }).click();
+  await page.getByRole("menuitem", { name: "Log Time" }).click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "Log Time", testInfo);
+
+  await visit(page, "/payments");
+  await button("Add a new payment").click();
+  await expect(page.getByText("Record New Invoice Payment")).toBeVisible();
+  await expectNoSeriousViolations(page, "New payment", testInfo);
+
+  await visit(page, `/clients/${client.sourceId}`);
+  await page.getByText("Relationship", { exact: true }).first().click();
+  await expect(page.getByText("Postal / ZIP Code").first()).toBeVisible();
+  await expectNoSeriousViolations(page, "Client relationship", testInfo);
+
+  await visit(page, "/expenses/new");
+  await button(/^(Other|Add) tax$/).click();
+  await expect(page.getByText("Taxes (1)")).toBeVisible();
+  await expectNoSeriousViolations(page, "Expense tax row", testInfo);
+
+  // axe takes a placeholder for a name, but it's the same in every row.
+  await visit(page, "/clients/new");
+  await button("Add Contact").click();
+  await button("Add Contact").click();
+  await page.getByLabel("Contact 2 first name").fill("Jane");
+  await button("Remove contact 1").click();
+  await expect(page.getByLabel("Contact 1 first name")).toHaveValue("Jane");
+});
+
+test("a dialog opens with Enter, keeps Tab inside, and Escape returns focus", async ({ page }) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 75);
+  await visit(page, `/invoices/${invoice.sourceId}`);
+
+  const opener = page.getByRole("button", { name: "Send..." });
+  await opener.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: /^Send Invoice/ });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+
+  // Focus moved into the dialog and stays there through more Tabs than it has controls.
+  const insideDialog = () =>
+    page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]')));
+  await expect.poll(insideDialog).toBe(true);
+  for (let i = 0; i < 30; i++) {
+    await page.keyboard.press("Tab");
+    expect(await insideDialog(), `focus left the dialog after ${i + 1} Tabs`).toBe(true);
+  }
+  await page.keyboard.press("Shift+Tab");
+  expect(await insideDialog()).toBe(true);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+test("signed-out pages have no serious accessibility violations", async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 210);
+  const { url } = await api(page, "GET", `/api/invoices/${invoice.sourceId}/share-link`);
+
+  const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const anon = await context.newPage();
+
+  for (const path of ["/login", "/recovery"]) {
+    await anon.goto(path);
+    await expect(anon.getByRole("heading").first()).toBeVisible();
+    await expectNoSeriousViolations(anon, path, testInfo);
+  }
+
+  await anon.goto(url);
+  await expect(anon.getByRole("main")).toContainText("$210.00");
+  await expectNoSeriousViolations(anon, "client invoice view", testInfo);
+
+  // The client portal: sign-in page, then signed in through the emailed one-time link.
+  await anon.goto("/portal");
+  await expect(anon.getByLabel("Email")).toBeVisible();
+  await expectNoSeriousViolations(anon, "portal sign-in", testInfo);
+
+  await signInToPortal(anon, client.email);
+  await expect(anon.getByRole("main")).toContainText(client.organization);
+  await expectNoSeriousViolations(anon, "signed-in portal", testInfo);
+
+  // Its tabs: one Tab stop, arrow keys move between them and select (issue #415). Each tab's
+  // table is checked too (their action columns have a translated, visually hidden header).
+  const tabs = anon.getByRole("tablist").first().getByRole("tab");
+  const count = await tabs.count();
+  expect(count).toBeGreaterThan(1);
+  await expect(anon.getByRole("tablist").first().locator('[role="tab"][tabindex="0"]')).toHaveCount(
+    1,
+  );
+  await tabs.first().click();
+  for (let i = 1; i < count; i++) {
+    await anon.keyboard.press("ArrowRight");
+    await expect(tabs.nth(i)).toBeFocused();
+    await expect(tabs.nth(i)).toHaveAttribute("aria-selected", "true");
+    await expectNoSeriousViolations(anon, `portal tab ${i + 1}`, testInfo);
+  }
+  await anon.keyboard.press("Home");
+  await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+  await context.close();
+});
+
+test("row menus, folder tabs and section toggles work from the keyboard", async ({ page }) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 64);
+
+  // A row's More Actions menu: Escape closes it and focus goes back to its button; arrows move.
+  await page.goto("/invoices");
+  const row = page.getByRole("row").filter({ hasText: invoice.invoiceNumber });
+  const more = row.getByRole("button", { name: "More Actions" });
+  await row.hover();
+  await more.click();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  const items = row.locator(".menu button");
+  await items.first().focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(items.nth(1)).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(row.locator(".menu")).toHaveCount(0);
+  await expect(more).toBeFocused();
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+
+  // Folder tabs on the client's page: only the selected tab is a Tab stop; arrows select.
+  await visit(page, `/clients/${client.sourceId}`);
+  const tablist = page.getByRole("tablist").first();
+  await expect(tablist.locator('[role="tab"][tabindex="0"]')).toHaveCount(1);
+  const selected = tablist.locator('[role="tab"][aria-selected="true"]');
+  await selected.focus();
+  const before = await selected.textContent();
+  await page.keyboard.press("ArrowRight");
+  const now = tablist.locator('[role="tab"][aria-selected="true"]');
+  await expect(now).not.toHaveText(before ?? "");
+  await expect(now).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(tablist.locator('[role="tab"][aria-selected="true"]')).toHaveText(before ?? "");
+
+  // History and Comments on the invoice is a button that says whether it's open.
+  await visit(page, `/invoices/${invoice.sourceId}`);
+  const toggle = page.getByRole("button", { name: /History and Comments/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Space");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
+test("list rows: Open and the row actions are reachable both ways from the keyboard", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 81);
+  await page.goto("/invoices");
+  const row = page.getByRole("row").filter({ hasText: invoice.invoiceNumber });
+  await expect(row).toHaveCount(1);
+  const more = row.getByRole("button", { name: "More Actions" });
+
+  // Tab from the row's checkbox: first the Open button (visible once focused), then the actions.
+  await row.getByRole("checkbox").focus();
+  await page.keyboard.press("Tab");
+  const open = row.getByRole("button", { name: /^Open\b/ });
+  await expect(open).toBeFocused();
+  await expect(open).toBeVisible();
+  // Shift+Tab back from whatever follows the row's last action lands on More Actions.
+  await more.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(more).toBeFocused();
+  await expect(row.locator(".ui-row-hover-pill-last")).toHaveCSS("opacity", "1");
+
+  // The row's menu is a WAI-ARIA menu: Enter opens it on its first item, End / Home jump, and
+  // Tab out of it closes it.
+  await page.keyboard.press("Enter");
+  const menu = row.getByRole("menu");
+  await expect(menu).toBeVisible();
+  const items = menu.getByRole("menuitem");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(menu).toHaveCount(0);
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+
+  // Open goes to the invoice.
+  await open.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`/invoices/${invoice.sourceId}$`));
+});
+
+test("closing a dialog opened from a menu returns focus to the menu's button", async ({ page }) => {
+  await visit(page, "/invoices");
+  const more = page.getByRole("button", { name: "More Actions" }).first();
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.getByRole("menuitem", { name: "Export Invoices" }).press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(more).toBeFocused();
+});
+
+test("Time Tracking's Choose a date button opens the shared calendar", async ({ page }) => {
+  await visit(page, "/time-tracking");
+  const choose = page.getByRole("button", { name: "Choose a date", exact: true });
+  await choose.click();
+  const calendar = page.getByRole("dialog", { name: "Choose a date" });
+  await expect(calendar).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(calendar).toBeHidden();
+  await expect(choose).toBeFocused();
+});
+
+/**
+ * Date fields (#504): one shared field everywhere, a text box with a single name and a calendar
+ * button. Chrome's native date input exposes its parts as spinbuttons named Year, Month and Day,
+ * which screen readers read on top of the label ("Year Year").
+ */
+async function expectAccessibleDateFields(page: Page, label: string) {
+  await expect(page.locator('input[type="date"]'), `${label}: native date input`).toHaveCount(0);
+  await expect(page.getByRole("spinbutton"), `${label}: date part spinbuttons`).toHaveCount(0);
+  const fields = page.locator(".date-input input");
+  const count = await fields.count();
+  expect(count, `${label}: date fields`).toBeGreaterThan(0);
+  for (let i = 0; i < count; i++) {
+    const field = fields.nth(i);
+    if (!(await field.isVisible())) continue;
+    // Named once, by its label: never empty, never a word said twice in a row.
+    await expect(field).toHaveAccessibleName(/\S/);
+    await expect(field).not.toHaveAccessibleName(/\b(\w+) \1\b/i);
+    await expect(field).toHaveAttribute("type", "text");
+  }
+}
+
+test("date fields have one name, take typed dates, and open a calendar", async ({
+  page,
+}, testInfo) => {
+  for (const path of ["/expenses/new", "/settings/accounting", "/bills/new"]) {
+    await visit(page, path);
+    await expectAccessibleDateFields(page, path);
+    await expectNoSeriousViolations(page, `${path} date fields`, testInfo);
+  }
+
+  await visit(page, "/expenses/new");
+  const date = page.getByRole("textbox", { name: "Expense Date" });
+  await expect(date).toHaveAccessibleName("Expense Date");
+
+  // Shown in the business's date format (en-US here, #544). Typed that way or as YYYY-MM-DD, and
+  // tidied into the format when the field is left.
+  await date.fill("2026-03-31");
+  await date.press("Tab");
+  await expect(date).toHaveValue("03/31/2026");
+  await date.fill("4/5/2026");
+  await date.press("Tab");
+  await expect(date).toHaveValue("04/05/2026");
+  await date.fill("2026/4/5");
+  await date.press("Tab");
+  await expect(date).toHaveValue("04/05/2026");
+
+  // An impossible date is refused the way the API refuses it, and the error is tied to the field.
+  await date.fill("02/30/2026");
+  await date.press("Tab");
+  const refusal = page.getByRole("alert").filter({ hasText: "02/30/2026 isn't a real date" });
+  await expect(refusal).toBeVisible();
+  await expect(date).toHaveAttribute("aria-invalid", "true");
+  await expect(date).toHaveAccessibleDescription(/02\/30\/2026 isn't a real date/);
+  await expect(date).toHaveAttribute("data-refused", /isn't a real date/);
+  await expect(date).toHaveValue("04/05/2026");
+  await date.fill("04/06/2026");
+  await expect(refusal).toHaveCount(0);
+  await expect(date).not.toHaveAttribute("aria-invalid", "true");
+
+  // The calendar button: opens on the chosen day, arrows move, Enter picks, focus comes back.
+  const choose = page
+    .locator(".date-input")
+    .filter({ has: date })
+    .getByRole("button", { name: "Choose date" });
+  await choose.focus();
+  await page.keyboard.press("Enter");
+  const calendar = page.getByRole("dialog", { name: "Choose date" });
+  await expect(calendar).toBeVisible();
+  await expectNoSeriousViolations(page, "open calendar", testInfo);
+  await expect(calendar.locator('[data-day="2026-04-06"]')).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowDown");
+  await expect(calendar.locator('[data-day="2026-04-14"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(calendar).toBeHidden();
+  await expect(date).toHaveValue("04/14/2026");
+  await expect(choose).toBeFocused();
+});
+
+test("a project's Reports tab, team picker and invite have no serious accessibility violations", async ({
+  page,
+}, testInfo) => {
+  const project = await create(page, "projects", { title: uniq("A11y Project") });
+  await create(page, "timeEntries", {
+    projectSourceId: project.sourceId,
+    duration: 3600,
+    billable: false,
+    isLogged: true,
+    startedAt: `${today()}T12:00:00`,
+  });
+  await visit(page, `/projects/${project.sourceId}`);
+  const chart = page.getByRole("region", { name: "Hours Logged" });
+  await chart.getByRole("button", { name: "Show table" }).click();
+  await page.getByRole("tab", { name: "Reports" }).click();
+  await expect(page.getByRole("heading", { name: "Time by Team Member" })).toBeVisible();
+  await expectNoSeriousViolations(page, "Project Reports tab", testInfo);
+
+  await page.getByRole("button", { name: "Manage Team" }).click();
+  const team = page.getByRole("dialog", { name: /^Team — / });
+  await expect(team.getByLabel("Search team members")).toBeVisible();
+  await expectNoSeriousViolations(page, "Project team picker", testInfo);
+  await team.getByRole("button", { name: "Invite a Team Member" }).click();
+  await expect(page.getByRole("dialog", { name: /^Invite a Team Member to/ })).toBeVisible();
+  await expectNoSeriousViolations(page, "Invite to project dialog", testInfo);
+});
+
+async function openPicker(page: Page, name: RegExp, key: string) {
+  const button = page.getByRole("button", { name });
+  await button.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(button).toBeFocused();
+  await expect(button).toHaveAttribute("type", "button");
+  const [picker] = await Promise.all([page.waitForEvent("filechooser"), page.keyboard.press(key)]);
+  return picker.element();
+}
+
+test.describe("receipt pickers", () => {
+  test.use({ hasTouch: true });
+  test("keyboard opens the expense and camera pickers", async ({ page }) => {
+    await visit(page, "/expenses/new");
+    const receipt = await openPicker(page, /Upload Receipt/, "Enter");
+    expect(await receipt.getAttribute("accept")).toBe("image/*,application/pdf");
+    const camera = await openPicker(page, /Take a photo/, "Space");
+    expect(await camera.getAttribute("capture")).toBe("environment");
+    await expect(page).toHaveURL(/expenses\/new$/);
+  });
+});
+
+test("keyboard opens both project file pickers", async ({ page }) => {
+  const client = await createClient(page);
+  const project = await create(page, "projects", {
+    title: uniq("Design"),
+    clientSourceId: client.sourceId,
+    clientAccess: true,
+  });
+  await signInToPortal(page, client.email);
+  await page.getByRole("tab", { name: /Projects/ }).click();
+  await page.getByRole("row").filter({ hasText: project.title }).getByRole("button").click();
+  const file = await openPicker(page, /Add a file/, "Space");
+  const attachment = await openPicker(page, /Attach files/, "Enter");
+  expect(await file.evaluate((el, other) => el !== other, attachment)).toBe(true);
+  await expect(file.getAttribute("multiple")).resolves.toBe("");
+  await expect(attachment.getAttribute("multiple")).resolves.toBe("");
+});
+
+test("keyboard search only points to visible results and Escape returns focus", async ({
+  page,
+}) => {
+  const term = uniq("Studio");
+  await createClient(page, term + " A");
+  await createClient(page, term + " B");
+  await visit(page, "/");
+  const trigger = page.getByRole("button", { name: "Search", exact: true });
+  const search = page.getByRole("combobox", { name: "Search", exact: true });
+  await trigger.press("Enter");
+  await expect(search).not.toHaveAttribute("aria-controls", /./);
+  await search.press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await search.fill(term);
+  const list = page.getByRole("listbox", { name: "Search results" });
+  const options = list.getByRole("group", { name: "Clients" }).getByRole("option");
+  await expect(options).toHaveCount(2);
+  await expect(search).toHaveAttribute("aria-controls", (await list.getAttribute("id"))!);
+  await options.first().press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await search.press("ArrowDown");
+  await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+  await expect(search).toHaveAttribute(
+    "aria-activedescendant",
+    (await options.nth(1).getAttribute("id"))!,
+  );
+  const name = await options.nth(1).innerText();
+  await search.press("Enter");
+  await expect(page).toHaveURL(/\/clients\/.+/);
+  await expect(page.getByRole("main")).toContainText(name.split("\n")[0]);
+});
+
+test("keyboard search keeps partial results and distinguishes errors from no matches", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  await visit(page, "/");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  const search = page.getByRole("combobox", { name: "Search", exact: true });
+  const empty = uniq("Unmatched");
+  await search.fill(empty);
+  await expect(page.getByText(/No matching records/)).toBeVisible();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/expenses?*", async (route) => {
+    await gate;
+    await route.fulfill({ status: 500, json: { error: "Unavailable" } });
+  });
+  await search.fill(empty + " two");
+  await expect(page.getByText("Searching…")).toBeVisible();
+  await expect(search).not.toHaveAttribute("aria-activedescendant", /./);
+  release();
+  await expect(page.getByText(/Couldn't load search results/)).toBeVisible();
+  await search.fill(client.organization);
+  await expect(page.getByRole("option", { name: new RegExp(client.organization) })).toBeVisible();
+  await expect(page.getByText(/Some results may be missing/)).toBeVisible();
+});
+
+test("keyboard calendar uses the business day and closes before its dialog", async ({ page }) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 50);
+  await page.clock.setFixedTime(new Date("2026-12-31T19:00:00Z"));
+  await page.route("**/api/business-profile", async (route) => {
+    const response = await route.fetch();
+    const profile = await response.json();
+    (profile.data ?? profile).timezone = "Asia/Tokyo";
+    await route.fulfill({ response, json: profile });
+  });
+  await visit(page, `/invoices/${invoice.sourceId}`);
+  await page.getByRole("button", { name: "Add a Payment" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Add a Payment" });
+  const choose = dialog.getByRole("button", { name: "Choose date" });
+  const calendar = dialog.getByRole("dialog", { name: "Choose date" });
+  await choose.press("Enter");
+  await expect(calendar.locator('[aria-current="date"]')).toHaveAttribute("data-day", "2027-01-01");
+  await expect(calendar.getByLabel("Year").locator("option").last()).toHaveText("2037");
+  await page.keyboard.press("Escape");
+  await expect(choose).toBeFocused();
+  await choose.press("Enter");
+  await choose.press("Escape");
+  await expect(calendar).toBeHidden();
+  await expect(dialog).toBeVisible();
+  await choose.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(calendar).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});
+
+test("keyboard month links show the chart totals and open invoices", async ({ page }) => {
+  await visit(page, "/");
+  const chart = page.getByRole("region", { name: "Revenue and Expenses" });
+  const link = chart.locator('a[href*="/invoices?"]').last();
+  const summary = chart.getByRole("status");
+  await expect(summary).toBeEmpty();
+  await chart.locator("[data-month]").last().hover();
+  await expect(summary).toContainText(/: received .*outstanding/);
+  const totals = await summary.innerText();
+  await page.mouse.move(0, 0);
+  await expect(summary).toBeEmpty();
+  await link.focus();
+  await expect(summary).toHaveText(totals);
+  await link.press("Tab");
+  await expect(summary).toBeEmpty();
+  await link.press("Enter");
+  await expect(page).toHaveURL(/\/invoices\?.*from=.*to=/);
+});
